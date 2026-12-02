@@ -91,6 +91,11 @@
     cursor: pointer;
   }
   .slot.filled { border-color: var(--ok); }
+  .slot.add { border-style: dashed; margin-bottom: 24px; }
+  .slot.add.full { opacity: 0.45; cursor: default; }
+  .slot-drop { margin-left: auto; flex: 0 0 auto; padding: 8px 12px; width: auto;
+               font-size: 0.8rem; background: transparent; color: var(--muted);
+               border: 1px solid var(--border); border-radius: 8px; }
   .thumb {
     width: 64px; height: 64px; flex: 0 0 64px; border-radius: 8px;
     background: var(--bg) center/cover no-repeat;
@@ -190,6 +195,17 @@
 
 <div class="slots" id="slots"></div>
 
+<div class="slots" id="extras"></div>
+
+<label class="slot add" id="addMore">
+  <span class="thumb">+</span>
+  <span class="slot-meta">
+    <span class="slot-name">Weitere Bilder</span><br>
+    <span class="slot-sub" id="addSub">optional, max. 6</span>
+  </span>
+  <input type="file" accept="image/*" multiple id="input-extra">
+</label>
+
 <button class="primary" id="send" disabled>Senden</button>
 <button class="ghost" id="reset">Zurücksetzen</button>
 
@@ -204,11 +220,12 @@ const SLOTS = [
   { key: "detail", label: "Detail", filename: "detail.jpg" },
 ];
 
+const MAX_EXTRAS = 6;     // zusätzliche Bilder ohne Bezeichnung
 const MAX_EDGE = 2000;    // longest side in px after downscale
 const QUALITY  = 0.85;    // jpeg quality
 
 const KINDS = {
-  graffiti:          { label: "Graffiti",          fields: ["area", "amount"] },
+  graffiti:          { label: "Graffiti",          fields: ["area"] },
   sachbeschaedigung: { label: "Sachbeschädigung", fields: ["kindFree", "amount"] },
   diebstahl:         { label: "Diebstahl",         fields: [], notice: true },
   frei:              { label: "Freie Auswahl",     fields: ["kindOwn", "amount"] },
@@ -228,7 +245,7 @@ const bodyTemplate = (v) => {
   if (v.kindFree) lines.push(`Art der Sachbeschädigung: ${v.kindFree}`);
   if (v.kindOwn)  lines.push(`Beschreibung: ${v.kindOwn}`);
   if (v.amount)   lines.push(`Schadenssumme (CHF): ${v.amount}`);
-  lines.push("", "Anhang: nah.jpg, fern.jpg, detail.jpg", "");
+  lines.push("", "Anhang: " + v.attachments.join(", "), "");
   return lines.join("\n");
 };
 
@@ -236,6 +253,7 @@ const bodyTemplate = (v) => {
 
 const photos = Object.create(null);   // key -> File
 const urls   = Object.create(null);   // key -> objectURL
+const extras = [];                    // [{ file, url }] – Bilder ohne Bezeichnung
 
 const $ = (id) => document.getElementById(id);
 const fromEl = $("dateFrom"), toEl = $("dateTo"), locEl = $("location"),
@@ -265,6 +283,61 @@ for (const s of SLOTS) {
     e.target.value = "";          // allow re-picking the same file
   });
 }
+
+/* ---------- extra photos ---------- */
+
+// Namen erst beim Rendern/Senden vergeben, damit nach dem Entfernen
+// wieder lückenlos durchnummeriert wird.
+const extraName = (i) => `bild${i + 1}.jpg`;
+
+function renderExtras() {
+  $("extras").innerHTML = extras.map((x, i) => `
+    <div class="slot filled">
+      <span class="thumb" style="background-image:url(&quot;${x.url}&quot;)"></span>
+      <span class="slot-meta">
+        <span class="slot-name">Bild ${i + 1}</span><br>
+        <span class="slot-sub">${extraName(i)} · ${(x.file.size / 1024 / 1024).toFixed(1)} MB</span>
+      </span>
+      <button type="button" class="slot-drop" data-drop="${i}">Entfernen</button>
+    </div>
+  `).join("");
+
+  const full = extras.length >= MAX_EXTRAS;
+  $("addMore").classList.toggle("full", full);
+  $("input-extra").disabled = full;
+  $("addSub").textContent = full
+    ? `Maximum erreicht (${MAX_EXTRAS})`
+    : `optional, noch ${MAX_EXTRAS - extras.length} möglich`;
+}
+
+$("extras").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-drop]");
+  if (!btn) return;
+  const [x] = extras.splice(Number(btn.dataset.drop), 1);
+  URL.revokeObjectURL(x.url);
+  renderExtras();
+});
+
+$("input-extra").addEventListener("change", async (e) => {
+  const picked = Array.from(e.target.files || []);
+  e.target.value = "";
+  if (!picked.length) return;
+
+  const room = MAX_EXTRAS - extras.length;
+  if (picked.length > room)
+    note(`Nur ${room} weitere Bilder möglich – überzählige ignoriert.`, true);
+
+  $("addSub").textContent = "wird verarbeitet…";
+  for (const raw of picked.slice(0, room)) {
+    try {
+      const file = await toJpeg(raw, "bild.jpg");
+      extras.push({ file, url: URL.createObjectURL(file) });
+    } catch (err) {
+      note("Bild konnte nicht gelesen werden: " + err.message, true);
+    }
+  }
+  renderExtras();
+});
 
 /* ---------- image processing ---------- */
 
@@ -332,6 +405,7 @@ function values() {
   };
   for (const name of (cfg ? cfg.fields : []))
     v[name] = EXTRA[name].value.trim();
+  v.attachments = attachments().map(f => f.name);
   return v;
 }
 
@@ -375,14 +449,24 @@ const today = new Date().toLocaleDateString("sv-SE");    // yyyy-mm-dd, local tz
 fromEl.value = today;
 toEl.value   = today;
 try { locEl.value = localStorage.getItem("vandalismus.location") || ""; } catch (e) {}
+renderExtras();
 applyKind();
 
 /* ---------- send ---------- */
 
+// die drei festen Bilder plus die Zusatzbilder, lückenlos benannt
+function attachments() {
+  return [
+    ...SLOTS.map(s => photos[s.key]).filter(Boolean),
+    ...extras.map((x, i) =>
+      new File([x.file], extraName(i), { type: "image/jpeg", lastModified: x.file.lastModified })),
+  ];
+}
+
 sendEl.addEventListener("click", async () => {
   if (!ready()) return;
+  const files = attachments();
   const v = values();
-  const files = SLOTS.map(s => photos[s.key]);
   const data = { files, title: subjectTemplate(v), text: bodyTemplate(v) };
 
   let reason;
@@ -405,7 +489,7 @@ sendEl.addEventListener("click", async () => {
   fallback(v, files, reason);
 });
 
-// download the three files, then open a prefilled mail without attachments
+// download all files, then open a prefilled mail without attachments
 function fallback(v, files, reason) {
   for (const f of files) {
     const a = document.createElement("a");
@@ -433,6 +517,9 @@ resetEl.addEventListener("click", () => {
     $("slot-" + s.key).classList.remove("filled");
     $("sub-" + s.key).textContent = s.filename;
   }
+  for (const x of extras) URL.revokeObjectURL(x.url);
+  extras.length = 0;
+  renderExtras();
   for (const el of Object.values(EXTRA)) el.value = "";
   kindEl.selectedIndex = 0;
   applyKind();
